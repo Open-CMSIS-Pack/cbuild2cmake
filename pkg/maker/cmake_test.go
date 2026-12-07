@@ -129,6 +129,134 @@ func TestNativeCMake(t *testing.T) {
 	assert.Contains(t, string(super), "set(OUTPUTS_1\n  \"${SOLUTION_ROOT}/out/core0/CM0/Debug/build/core0.elf\"\n)")
 }
 
+func TestNativeCMakePreset(t *testing.T) {
+	solutionDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	root, err := os.OpenRoot(solutionDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	require.NoError(t, root.WriteFile("solution.cbuild-idx.yml", []byte(`build-idx:
+  csolution: solution.csolution.yml
+  cbuilds:
+    - cbuild: app.cbuild.yml
+      cmake: true
+`), 0600))
+	require.NoError(t, root.WriteFile("app.cbuild.yml", []byte(`build:
+  context: app.Debug+Host
+  cmake:
+    source: native source
+    generator: Ninja
+    configure:
+      - '-DPRESET_MESSAGE=say "hello world" from C:\SDK ${literal}'
+    target: firmware
+    preset:
+      configure: configure-debug
+      build: build-debug
+      binary-dir: native source/preset output
+    images:
+      - image: firmware.elf
+        type: elf
+`), 0600))
+
+	var m maker.Maker
+	m.Params.InputFile = filepath.ToSlash(filepath.Join(solutionDir, "solution.cbuild-idx.yml"))
+	require.NoError(t, m.GenerateCMakeLists())
+	require.Len(t, m.SelectedToolchainVersion, 1)
+	assert.Nil(t, m.SelectedToolchainVersion[0])
+	assert.Empty(t, m.ToolchainConfigs)
+
+	wrapper, err := root.ReadFile("tmp/app.Debug+Host/CMakeLists.txt")
+	require.NoError(t, err)
+	assert.Contains(t, string(wrapper), `COMMAND ${CMAKE_COMMAND} --preset "configure-debug" -G "Ninja" "-DPRESET_MESSAGE=say \"hello world\" from C:\\SDK \${literal}" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`)
+	assert.Contains(t, string(wrapper), `COMMAND ${CMAKE_COMMAND} --build --preset "build-debug" --target "firmware"`)
+	assert.Equal(t, 2, strings.Count(string(wrapper), `WORKING_DIRECTORY "${SOLUTION_ROOT}/native source"`))
+	assert.Equal(t, 2, strings.Count(string(wrapper), "  VERBATIM\n"))
+
+	for _, tool := range []string{"cmake", "ninja"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required to run the generated CMake project: %v", tool, err)
+		}
+	}
+	require.NoError(t, root.Mkdir("native source", 0755))
+	require.NoError(t, root.WriteFile("native source/CMakePresets.json", []byte(`{
+  "version": 3,
+  "configurePresets": [{
+    "name": "configure-debug",
+    "generator": "Ninja",
+    "binaryDir": "${sourceDir}/preset output",
+    "cacheVariables": {"CMAKE_EXPORT_COMPILE_COMMANDS": "OFF"}
+  }],
+  "buildPresets": [{
+    "name": "build-debug",
+    "configurePreset": "configure-debug",
+    "targets": ["unused"]
+  }]
+}
+`), 0600))
+	require.NoError(t, root.WriteFile("native source/CMakeLists.txt", []byte(`cmake_minimum_required(VERSION 3.27)
+project(native NONE)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/options.txt" "${PRESET_MESSAGE}\n${CMAKE_EXPORT_COMPILE_COMMANDS}")
+add_custom_target(firmware COMMAND ${CMAKE_COMMAND} -E touch firmware.elf)
+`), 0600))
+
+	configure := exec.Command("cmake", "-G", "Ninja", "-S", "tmp", "-B", "build")
+	configure.Dir = solutionDir
+	output, err := configure.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	build := exec.Command("cmake", "--build", "build")
+	build.Dir = solutionDir
+	output, err = build.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	assert.FileExists(t, filepath.Join(solutionDir, "native source", "preset output", "firmware.elf"))
+	options, err := root.ReadFile("native source/preset output/options.txt")
+	require.NoError(t, err)
+	assert.Equal(t, `say "hello world" from C:\SDK ${literal}`+"\nON", strings.ReplaceAll(string(options), "\r\n", "\n"))
+}
+
+func TestSuperCMakeListsWithMixedContexts(t *testing.T) {
+	solutionDir := filepath.ToSlash(t.TempDir())
+	m := maker.Maker{Vars: maker.Vars{SolutionRoot: solutionDir, SolutionTmpDir: solutionDir}}
+	compilerRoot := t.TempDir()
+	m.EnvVars.CompilerRoot = filepath.ToSlash(compilerRoot)
+	require.NoError(t, os.WriteFile(filepath.Join(compilerRoot, "MIXEDTEST.1.0.0.cmake"), nil, 0600))
+	t.Setenv("MIXEDTEST_TOOLCHAIN_1_0_0", compilerRoot)
+
+	firstPreset := maker.Cbuild{BaseDir: solutionDir, SolutionRoot: solutionDir, NativeCMakeContext: true}
+	firstPreset.BuildDescType.Context = "native-first"
+	firstPreset.BuildDescType.CMake.Preset = &maker.NativeCMakePreset{ResolvedBinaryDir: "preset output"}
+	absoluteImage := solutionDir + "/firmware $signed.hex"
+	firstPreset.BuildDescType.CMake.Images = []maker.NativeCMakeImage{
+		{Image: "images/../firmware.elf", Type: "elf"},
+		{Image: absoluteImage, Type: "hex"},
+	}
+	secondPreset := firstPreset
+	secondPreset.BuildDescType.Context = "native-second"
+	secondPreset.BuildDescType.CMake.Images = []maker.NativeCMakeImage{
+		{Image: solutionDir + "/preset output/firmware.elf", Type: "elf"},
+	}
+	west := maker.Cbuild{BaseDir: solutionDir, SolutionRoot: solutionDir, WestContext: true}
+	west.BuildDescType.Context = "west"
+	west.BuildDescType.Compiler = "MIXEDTEST"
+	m.Cbuilds = []maker.Cbuild{firstPreset, west, secondPreset}
+
+	require.NoError(t, m.ProcessToolchain())
+	require.Len(t, m.SelectedToolchainVersion, 3)
+	assert.Nil(t, m.SelectedToolchainVersion[0])
+	assert.Equal(t, semver.MustParse("1.0.0"), m.SelectedToolchainVersion[1])
+	assert.Nil(t, m.SelectedToolchainVersion[2])
+	require.NoError(t, m.CreateSuperCMakeLists())
+	content, err := os.ReadFile(filepath.Join(solutionDir, "CMakeLists.txt"))
+	require.NoError(t, err)
+	super := string(content)
+	assert.Contains(t, super, "set(COMPILERS\n  \"selected by CMake preset\"\n  \"MIXEDTEST V1.0.0\"\n  \"selected by CMake preset\"\n)")
+	assert.Contains(t, super, "set(WEST_CONTEXTS\n  \"false\"\n  \"true\"\n  \"false\"\n)")
+	assert.Contains(t, super, "set(NATIVE_CMAKE_CONTEXTS\n  \"true\"\n  \"false\"\n  \"true\"\n)")
+	assert.Contains(t, super, "set(WEST_TARGET)\n  list(GET WEST_CONTEXTS ${INDEX} WEST_CONTEXT)")
+	assert.Contains(t, super, "set(NATIVE_CMAKE_TARGET)\n  list(GET NATIVE_CMAKE_CONTEXTS ${INDEX} NATIVE_CMAKE_CONTEXT)")
+	assert.Contains(t, super, "set(OUTPUTS_1\n  \"${SOLUTION_ROOT}/preset output/firmware.elf\"\n  \""+solutionDir+"/firmware \\$signed.hex\"\n)")
+	assert.Contains(t, super, "set(OUTPUTS_3\n)")
+}
+
 func TestSuperCMakeListsRejectsCbuildOnDifferentVolume(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("filepath.Rel only rejects different volumes on Windows")

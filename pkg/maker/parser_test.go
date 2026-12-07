@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Arm Limited. All rights reserved.
+ * Copyright (c) 2024-2026 Arm Limited. All rights reserved.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -7,12 +7,18 @@
 package maker_test
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	utils "github.com/Open-CMSIS-Pack/cbuild2cmake/pkg/utils"
 
 	"github.com/Open-CMSIS-Pack/cbuild2cmake/pkg/maker"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParser(t *testing.T) {
@@ -147,6 +153,25 @@ func TestParser(t *testing.T) {
 		assert.False(m.Cbuilds[0].WestContext)
 	})
 
+	t.Run("test parsing native cmake preset", func(t *testing.T) {
+		buildFile := filepath.Join(t.TempDir(), "app.cbuild.yml")
+		require.NoError(t, os.WriteFile(buildFile, []byte(`build:
+  cmake:
+    source: native
+    preset:
+      configure: firmware
+      build: debug
+      binary-dir: ../build/Debug
+`), 0600))
+		data, err := m.ParseCbuildFile(buildFile)
+		require.NoError(t, err)
+		assert.Equal(&maker.NativeCMakePreset{
+			Configure:         "firmware",
+			Build:             "debug",
+			ResolvedBinaryDir: "../build/Debug",
+		}, data.BuildDescType.CMake.Preset)
+	})
+
 	t.Run("test parsing invalid cbuild-idx.yml", func(t *testing.T) {
 		_, err := m.ParseCbuildIndexFile(testRoot + "/invalid.cbuild-idx.yml")
 		assert.Error(err)
@@ -202,4 +227,60 @@ func TestParser(t *testing.T) {
 		assert.Equal("csolution version 2.11.0", data.BuildIdx.GeneratedBy)
 		assert.True(data.BuildIdx.ImageOnly)
 	})
+}
+
+func TestParseCMakePresetValidation(t *testing.T) {
+	const preset = `    preset:
+      configure: configure-debug
+      build: build-debug
+      binary-dir: native/build
+`
+	for _, tc := range []struct {
+		name         string
+		missingField string
+		option       string
+		nonNative    bool
+		wantError    string
+	}{
+		{name: "non-native context", nonNative: true, wantError: "CMake preset requires a native CMake context"},
+		{name: "missing configure preset", missingField: "      configure: configure-debug\n"},
+		{name: "missing build preset", missingField: "      build: build-debug\n"},
+		{name: "missing binary directory", missingField: "      binary-dir: native/build\n"},
+		{name: "preset option", option: "--preset another"},
+		{name: "leading whitespace and equals", option: "  --preset=another"},
+		{name: "source directory option", option: "-S other"},
+		{name: "binary directory option", option: "-Bother"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			index := fmt.Sprintf(`build-idx:
+  csolution: solution.csolution.yml
+  cbuilds:
+    - cbuild: app.cbuild.yml
+      cmake: %t
+`, !tc.nonNative)
+			build := "build:\n  context: app.Debug+Host\n  cmake:\n"
+			if !tc.nonNative {
+				build += "    source: native\n"
+			}
+			presetYAML := preset
+			wantError := tc.wantError
+			if tc.missingField != "" {
+				presetYAML = strings.Replace(presetYAML, tc.missingField, "", 1)
+				wantError = "CMake preset mode requires preset.configure, preset.build, and preset.binary-dir"
+			}
+			build += presetYAML
+			if tc.option != "" {
+				option := strconv.Quote(tc.option)
+				build += "    configure:\n      - " + option + "\n"
+				wantError = "CMake configure option " + option + " conflicts with preset mode"
+			}
+			indexPath := filepath.Join(dir, "solution.cbuild-idx.yml")
+			require.NoError(t, os.WriteFile(indexPath, []byte(index), 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "app.cbuild.yml"), []byte(build), 0600))
+
+			m := maker.Maker{Params: maker.Params{InputFile: filepath.ToSlash(indexPath)}}
+			require.ErrorContains(t, m.ParseCbuildFiles(), `context "app.Debug+Host" `+wantError)
+		})
+	}
 }

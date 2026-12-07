@@ -25,6 +25,18 @@ type Toolchain struct {
 }
 
 func (m *Maker) ProcessToolchain() error {
+	m.SelectedToolchainVersion = make([]*semver.Version, len(m.Cbuilds))
+	m.SelectedToolchainConfig = make([]string, len(m.Cbuilds))
+	needsToolchain := false
+	for _, cbuild := range m.Cbuilds {
+		if cbuild.BuildDescType.CMake.Preset == nil {
+			needsToolchain = true
+			break
+		}
+	}
+	if !needsToolchain {
+		return nil
+	}
 
 	toolchainFiles, err := os.ReadDir(m.EnvVars.CompilerRoot)
 	if err != nil {
@@ -79,9 +91,10 @@ func (m *Maker) ProcessToolchain() error {
 	}
 
 	// Get each context's toolchain
-	m.SelectedToolchainVersion = make([]*semver.Version, len(m.Cbuilds))
-	m.SelectedToolchainConfig = make([]string, len(m.Cbuilds))
 	for index, cbuild := range m.Cbuilds {
+		if cbuild.BuildDescType.CMake.Preset != nil {
+			continue
+		}
 		contextConstraints := make(map[*semver.Constraints]bool)
 		var contextToolchain string
 		if strings.Contains(cbuild.BuildDescType.Compiler, "@") {
