@@ -284,12 +284,21 @@ type NativeCMake struct {
 	Configure []string           `yaml:"configure"`
 	Target    string             `yaml:"target"`
 	Images    []NativeCMakeImage `yaml:"images"`
+	Preset    *NativeCMakePreset `yaml:"preset"`
+}
+
+type NativeCMakePreset struct {
+	Configure         string `yaml:"configure"`
+	Build             string `yaml:"build"`
+	ResolvedBinaryDir string `yaml:"binary-dir"`
 }
 
 type NativeCMakeImage struct {
 	Image string `yaml:"image"`
 	Type  string `yaml:"type"`
 }
+
+var presetReservedOption = regexp.MustCompile(`^\s*(--preset([=\s]|$)|-[BS])`)
 
 func validateContextClassification(cbuildRef Cbuilds, cbuild Cbuild) error {
 	context := cbuild.BuildDescType.Context
@@ -302,7 +311,21 @@ func validateContextClassification(cbuildRef Cbuilds, cbuild Cbuild) error {
 	if cbuildRef.CMake != (cbuild.BuildDescType.CMake.Source != "") {
 		return errors.New("context " + strconv.Quote(context) + " native CMake classification does not match its build description")
 	}
-	for _, image := range cbuild.BuildDescType.CMake.Images {
+	native := cbuild.BuildDescType.CMake
+	if native.Preset != nil {
+		if !cbuildRef.CMake {
+			return errors.New("context " + strconv.Quote(context) + " CMake preset requires a native CMake context")
+		}
+		if native.Preset.Configure == "" || native.Preset.Build == "" || native.Preset.ResolvedBinaryDir == "" {
+			return errors.New("context " + strconv.Quote(context) + " CMake preset mode requires preset.configure, preset.build, and preset.binary-dir")
+		}
+		for _, option := range native.Configure {
+			if presetReservedOption.MatchString(option) {
+				return errors.New("context " + strconv.Quote(context) + " CMake configure option " + strconv.Quote(option) + " conflicts with preset mode; select the preset and source in the solution and set binaryDir in the configure preset")
+			}
+		}
+	}
+	for _, image := range native.Images {
 		if image.Image == "" {
 			return errors.New("context " + strconv.Quote(context) + " native CMake image path cannot be empty")
 		}

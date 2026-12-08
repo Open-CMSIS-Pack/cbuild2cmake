@@ -28,20 +28,33 @@ endif()
 func (m *Maker) CreateSuperCMakeLists() error {
 	// Iterate over cbuilds
 	var contexts, dirs, westContextFlags, nativeCMakeContextFlags, contextOutputs, compilers string
-	west := false
-	nativeCMake := false
+	var westCount, nativeCMakeCount int
+	presetOutputs := make(map[string]bool)
+	presetRoots := strings.NewReplacer(
+		"${SOLUTION_ROOT}", m.SolutionRoot,
+		"${CMSIS_PACK_ROOT}", m.EnvVars.PackRoot,
+		"${CMSIS_COMPILER_ROOT}", m.EnvVars.CompilerRoot,
+	)
 	for i, cbuild := range m.Cbuilds {
 		contexts = contexts + "  \"" + strings.ReplaceAll(cbuild.BuildDescType.Context, " ", "_") + "\"\n"
 		dirs = dirs + "  \"${CMAKE_CURRENT_SOURCE_DIR}/" + cbuild.BuildDescType.Context + "\"\n"
 		westContext := cbuild.WestContext
 		nativeCMakeContext := cbuild.NativeCMakeContext
-		west = west || westContext
-		nativeCMake = nativeCMake || nativeCMakeContext
+		if westContext {
+			westCount++
+		}
+		if nativeCMakeContext {
+			nativeCMakeCount++
+		}
 		westContextFlags += "  \"" + strconv.FormatBool(westContext) + "\"\n"
 		nativeCMakeContextFlags += "  \"" + strconv.FormatBool(nativeCMakeContext) + "\"\n"
 
-		compilers += "  \"" + m.RegisteredToolchains[m.SelectedToolchainVersion[i]].Name +
-			" V" + m.SelectedToolchainVersion[i].String() + "\"\n"
+		compiler := "selected by CMake preset"
+		if cbuild.BuildDescType.CMake.Preset == nil {
+			version := m.SelectedToolchainVersion[i]
+			compiler = m.RegisteredToolchains[version].Name + " V" + version.String()
+		}
+		compilers += "  \"" + compiler + "\"\n"
 
 		var contextOutputsName = "OUTPUTS_" + strconv.Itoa(i+1)
 		contextOutputs += "\nset(" + contextOutputsName + "\n"
@@ -52,7 +65,18 @@ func (m *Maker) CreateSuperCMakeLists() error {
 			return err
 		}
 		cbuildRelativePath = filepath.ToSlash(cbuildRelativePath)
-		if nativeCMakeContext {
+		if cbuild.BuildDescType.CMake.Preset != nil {
+			for _, image := range cbuild.presetImagePaths(cbuildRelativePath) {
+				// Several CMSIS contexts can identify the same native output.
+				// Ninja requires a single producer for each byproduct.
+				key := filepath.Clean(presetRoots.Replace(image))
+				if presetOutputs[key] {
+					continue
+				}
+				presetOutputs[key] = true
+				contextOutputs += "  " + cmakePathArgument(image) + "\n"
+			}
+		} else if nativeCMakeContext {
 			for _, image := range cbuild.BuildDescType.CMake.Images {
 				output := cbuild.AddRootPrefix(cbuildRelativePath, path.Join(cbuild.BuildDescType.OutputDirs.Outdir, image.Image))
 				contextOutputs += "  \"" + output + "\"\n"
@@ -69,15 +93,21 @@ func (m *Maker) CreateSuperCMakeLists() error {
 
 	var westContexts, westContextCheck, westTarget string
 	var nativeCMakeContexts, nativeCMakeContextCheck, nativeCMakeTarget, excludeFromMain string
-	if west {
+	if westCount > 0 {
 		westContexts = "\nset(WEST_CONTEXTS\n" + westContextFlags + ")\n"
 		westContextCheck = "\n  list(GET WEST_CONTEXTS ${INDEX} WEST_CONTEXT)\n  if(WEST_CONTEXT)\n    set(WEST_TARGET \"--target west\")\n  endif()"
+		if westCount < len(m.Cbuilds) {
+			westContextCheck = "\n  set(WEST_TARGET)" + westContextCheck
+		}
 		westTarget = " ${WEST_TARGET}"
 		excludeFromMain = "\n    EXCLUDE_FROM_MAIN TRUE"
 	}
-	if nativeCMake {
+	if nativeCMakeCount > 0 {
 		nativeCMakeContexts = "\nset(NATIVE_CMAKE_CONTEXTS\n" + nativeCMakeContextFlags + ")\n"
 		nativeCMakeContextCheck = "\n  list(GET NATIVE_CMAKE_CONTEXTS ${INDEX} NATIVE_CMAKE_CONTEXT)\n  if(NATIVE_CMAKE_CONTEXT)\n    set(NATIVE_CMAKE_TARGET \"--target cmake\")\n  endif()"
+		if nativeCMakeCount < len(m.Cbuilds) {
+			nativeCMakeContextCheck = "\n  set(NATIVE_CMAKE_TARGET)" + nativeCMakeContextCheck
+		}
 		nativeCMakeTarget = " ${NATIVE_CMAKE_TARGET}"
 		excludeFromMain = "\n    EXCLUDE_FROM_MAIN TRUE"
 	}
@@ -88,7 +118,7 @@ func (m *Maker) CreateSuperCMakeLists() error {
 	} else {
 		logConfigure = "\n    LOG_CONFIGURE         ON"
 		logConfigure += "\n    LOG_OUTPUT_ON_FAILURE ON"
-		if !west && !nativeCMake {
+		if westCount == 0 && nativeCMakeCount == 0 {
 			stepLog = "\n    LOG               TRUE"
 		}
 	}
