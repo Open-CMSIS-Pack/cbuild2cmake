@@ -135,6 +135,9 @@ func TestNativeCMakePreset(t *testing.T) {
 	root, err := os.OpenRoot(solutionDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	t.Setenv("CMSIS_PACK_ROOT", filepath.Join(solutionDir, "pack root"))
+	require.NoError(t, root.MkdirAll("pack root/Vendor", 0755))
+	require.NoError(t, root.WriteFile("pack root/Vendor/toolchain.cmake", []byte("set(TOOLCHAIN_LOADED ON)\n"), 0600))
 	require.NoError(t, root.WriteFile("solution.cbuild-idx.yml", []byte(`build-idx:
   csolution: solution.csolution.yml
   cbuilds:
@@ -147,7 +150,8 @@ func TestNativeCMakePreset(t *testing.T) {
     source: native source
     generator: Ninja
     configure:
-      - '-DPRESET_MESSAGE=say "hello world" from C:\SDK ${literal}'
+      - '-DPRESET_MESSAGE=say "hello world" from C:\SDK ${literal} ${SOLUTION_ROOT} ${CMSIS_COMPILER_ROOT}'
+      - '-DCMAKE_TOOLCHAIN_FILE=${CMSIS_PACK_ROOT}/Vendor/toolchain.cmake'
     target: firmware
     preset:
       configure: configure-debug
@@ -167,7 +171,9 @@ func TestNativeCMakePreset(t *testing.T) {
 
 	wrapper, err := root.ReadFile("tmp/app.Debug+Host/CMakeLists.txt")
 	require.NoError(t, err)
-	assert.Contains(t, string(wrapper), `COMMAND ${CMAKE_COMMAND} --preset "configure-debug" -G "Ninja" "-DPRESET_MESSAGE=say \"hello world\" from C:\\SDK \${literal}" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`)
+	assert.Contains(t, string(wrapper), `COMMAND ${CMAKE_COMMAND} --preset "configure-debug" -G "Ninja" `+
+		`"-DPRESET_MESSAGE=say \"hello world\" from C:\\SDK \${literal} ${SOLUTION_ROOT} ${CMSIS_COMPILER_ROOT}" `+
+		`"-DCMAKE_TOOLCHAIN_FILE=${CMSIS_PACK_ROOT}/Vendor/toolchain.cmake" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`)
 	assert.Contains(t, string(wrapper), `COMMAND ${CMAKE_COMMAND} --build --preset "build-debug" --target "firmware"`)
 	assert.Equal(t, 2, strings.Count(string(wrapper), `WORKING_DIRECTORY "${SOLUTION_ROOT}/native source"`))
 	assert.Equal(t, 2, strings.Count(string(wrapper), "  VERBATIM\n"))
@@ -195,7 +201,7 @@ func TestNativeCMakePreset(t *testing.T) {
 `), 0600))
 	require.NoError(t, root.WriteFile("native source/CMakeLists.txt", []byte(`cmake_minimum_required(VERSION 3.27)
 project(native NONE)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/options.txt" "${PRESET_MESSAGE}\n${CMAKE_EXPORT_COMPILE_COMMANDS}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/options.txt" "${PRESET_MESSAGE}\n${CMAKE_EXPORT_COMPILE_COMMANDS}\n${TOOLCHAIN_LOADED}")
 add_custom_target(firmware COMMAND ${CMAKE_COMMAND} -E touch firmware.elf)
 `), 0600))
 
@@ -210,7 +216,8 @@ add_custom_target(firmware COMMAND ${CMAKE_COMMAND} -E touch firmware.elf)
 	assert.FileExists(t, filepath.Join(solutionDir, "native source", "preset output", "firmware.elf"))
 	options, err := root.ReadFile("native source/preset output/options.txt")
 	require.NoError(t, err)
-	assert.Equal(t, `say "hello world" from C:\SDK ${literal}`+"\nON", strings.ReplaceAll(string(options), "\r\n", "\n"))
+	assert.Equal(t, `say "hello world" from C:\SDK ${literal} `+m.SolutionRoot+" "+m.EnvVars.CompilerRoot+"\nON\nON",
+		strings.ReplaceAll(string(options), "\r\n", "\n"))
 }
 
 func TestSuperCMakeListsWithMixedContexts(t *testing.T) {

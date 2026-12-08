@@ -41,7 +41,7 @@ func (m *Maker) CreateNativeCMakeLists(index int) error {
 			configureArgs += " -G " + cmakeArgument(nativeCMake.Generator)
 		}
 		for _, option := range nativeCMake.Configure {
-			configureArgs += " " + cmakeArgument(option)
+			configureArgs += " " + cmakeConfigureRootUnescaper.Replace(cmakeArgument(option))
 		}
 		// Keep export enabled so build tooling can list the project's source files.
 		configureArgs += " -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
@@ -127,6 +127,12 @@ func (c *Cbuild) presetImagePaths(base string) []string {
 }
 
 var cmakeArgumentEscaper = strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "$", "\\$")
+
+var cmakeConfigureRootUnescaper = strings.NewReplacer(
+	`\${SOLUTION_ROOT}`, `${SOLUTION_ROOT}`,
+	`\${CMSIS_PACK_ROOT}`, `${CMSIS_PACK_ROOT}`,
+	`\${CMSIS_COMPILER_ROOT}`, `${CMSIS_COMPILER_ROOT}`,
+)
 
 func cmakeArgument(value string) string {
 	return "\"" + cmakeArgumentEscaper.Replace(value) + "\""
